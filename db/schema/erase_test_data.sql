@@ -1,5 +1,6 @@
 CREATE OR REPLACE PROCEDURE erase_test_data()
 LANGUAGE plpgsql
+SET search_path TO sorokin_food, exts, pg_catalog
 AS $$
 BEGIN
     DELETE FROM review;

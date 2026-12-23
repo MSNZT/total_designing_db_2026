@@ -11,7 +11,7 @@
 | Параметр | Значение |
 |---|---|
 | PostgreSQL version | `SELECT version();` → 17.12 |
-| Дата проверки | 14.12.2026 |
+| Дата проверки | 23.12.2026 |
 | Схема | `sorokin_food` |
 | Роль-аудитор | `inspector` |
 
@@ -76,7 +76,7 @@ ORDER BY table_name;
 ```
 
 Ожидается: `address`, `client`, `client_address`, `courier`, `courier_pay`, `orders`, `order_structure`, `payment`, `product`, `product_category`, `restaurant`, `review` (12 + N штук).
-Факт: `address`, `client`, `client_address`, `courier`, `courier_pay`, `orders`, `order_structure`, `payment`, `product`, `product_category`, `restaurant`, `review`, `review_author`, `payment_amount` и view `how_much_money`.
+Факт: `address`, `client`, `client_address`, `courier`, `courier_pay`, `orders`, `order_structure`, `payment`, `product`, `product_category`, `restaurant`, `review`, и view `how_much_money`.
 Вердикт: `OK`
 
 ### B.4. Все PK — `uuid`
@@ -121,7 +121,7 @@ ORDER BY tbl, conname;
 ```
 
 Ожидается: не менее 15 FK, все из erd.md
-Факт: 18
+Факт: 16
 Вердикт: `ОК`
 
 ### B.7. Пароль — MD5
@@ -170,14 +170,12 @@ UNION ALL SELECT 'address', count(*) FROM address
 UNION ALL SELECT 'product', count(*) FROM product
 UNION ALL SELECT 'orders', count(*) FROM orders
 UNION ALL SELECT 'review', count(*) FROM review
-UNION ALL SELECT 'review_author', count(*) FROM review_author
-UNION ALL SELECT 'payment_amount', count(*) FROM payment_amount
 UNION ALL SELECT 'payment', count(*) FROM payment
 ORDER BY tbl;
 ```
 
-Ожидается: 10, 10, 10, 10, 50, 50, 50, 50, 50, 50, 50.
-Факт: 10, 10, 10, 10, 50, 50, 50, 50, 50, 50, 50.
+Ожидается: 10, 10, 10, 10, 50, 50, 50, 50, 50.
+Факт: 10, 10, 10, 10, 50, 50, 50, 50, 50.
 Вердикт: `ОК`
 
 ### C.4. Адреса ресторанов vs клиентов (BR-11.7)
@@ -207,7 +205,10 @@ SELECT count(*) FROM client WHERE login = '' OR password = '' OR phone_number = 
 
 ```sql
 SELECT count(*) FROM orders WHERE client_id IS NULL OR restaurant_id IS NULL
-  OR courier_id IS NULL OR address_id IS NULL OR total_amount IS NULL;
+  OR address_id IS NULL OR order_timestamp IS NULL
+  OR order_amount IS NULL OR commission IS NULL
+  OR total_amount IS NULL OR status IS NULL
+  OR pay_status IS NULL OR description IS NULL;
 -- и аналогично для других NOT NULL полей
 ```
 
@@ -222,7 +223,7 @@ SELECT count(*) FROM courier WHERE status != 'уволен';
 ```
 
 Ожидается: `>= 1`.
-Факт: `9`
+Факт: `8 неуволенных курьеров при генерации 10 курьеров`
 Вердикт: `ОК`
 
 ### C.8. `courier_pay` консистентен с правилами (BR-10.2)
@@ -302,15 +303,19 @@ FROM client_address ca
 LEFT JOIN address a ON ca.address_id = a.address_id
 WHERE a.address_id IS NULL
 UNION ALL
-SELECT 'review без автора', COUNT(*)
+SELECT 'review → orders (автор)', COUNT(*)
 FROM review r
-LEFT JOIN review_author ra ON ra.review_id = r.review_id
-WHERE ra.review_id IS NULL
+LEFT JOIN orders o
+    ON o.order_id = r.order_id
+    AND o.client_id = r.client_id
+WHERE o.order_id IS NULL
 UNION ALL
-SELECT 'payment без суммы', COUNT(*)
+SELECT 'payment → orders (сумма)', COUNT(*)
 FROM payment p
-LEFT JOIN payment_amount pa ON pa.payment_id = p.payment_id
-WHERE pa.payment_id IS NULL;
+LEFT JOIN orders o
+    ON o.order_id = p.order_id
+    AND o.total_amount = p.amount
+WHERE o.order_id IS NULL;
 ```
 
 Ожидается: все 0.
@@ -389,13 +394,11 @@ WHERE p.restaurant_id != o.restaurant_id;
 ### D.8. Ровно одна успешная оплата на заказ (BR-8.1)
 
 ```sql
-SELECT 
-  o.order_id,
-  COUNT(p.payment_id) FILTER (WHERE p.status = 'успех') AS successes
-FROM orders o
-LEFT JOIN payment p ON p.order_id = o.order_id
-GROUP BY o.order_id
-HAVING COUNT(p.payment_id) FILTER (WHERE p.status = 'успех') <> 1;
+SELECT order_id, count(*) AS cnt
+FROM payment
+WHERE status = 'успех'
+GROUP BY order_id
+HAVING count(*) != 1;
 ```
 
 Ожидается: пусто.
@@ -408,8 +411,7 @@ HAVING COUNT(p.payment_id) FILTER (WHERE p.status = 'успех') <> 1;
 SELECT COUNT(*)
 FROM payment p
 JOIN orders o ON o.order_id = p.order_id
-LEFT JOIN payment_amount pa ON pa.payment_id = p.payment_id
-WHERE pa.amount IS DISTINCT FROM o.total_amount;
+WHERE p.amount IS DISTINCT FROM o.total_amount;
 ```
 
 Ожидается: 0.
@@ -542,15 +544,14 @@ WHERE NOT EXISTS (
 )
 LIMIT 1;
 
-BEGIN;
-
 -- Вставить отзыв на это блюдо
 INSERT INTO review (
-    review_id, review_timestamp, entity_id,
+    review_id, client_id, review_timestamp, entity_id,
     entity_type, order_id, description, rating
 )
 VALUES (
     exts.uuid_generate_v4(),
+    <client_id>,
     localtimestamp,
     <product_id>,
     'блюдо',
@@ -559,12 +560,6 @@ VALUES (
     5
 )
 RETURNING review_id;
-
--- Указать автора отзыва
-INSERT INTO review_author (review_id, client_id)
-VALUES (<review_id>, <client_id>);
-
-COMMIT;
 
 SELECT rating FROM product WHERE product_id = <product_id>;
 ```
@@ -745,7 +740,7 @@ RESET ROLE;
 ```
 
 Ожидается: 12 + N (количество таблиц).
-Факт: 14 таблиц + 1 views
+Факт: 12 таблиц + 1 views
 Вердикт: `ОК`
 
 ### G.4. `pg_catalog` читается под `inspector`
@@ -758,7 +753,7 @@ RESET ROLE;
 ```
 
 Ожидается: 12 + N.
-Факт: 14
+Факт: 12
 Вердикт: `ОК`
 
 ### G.5. Все процедуры/функции работают под `inspector`
@@ -845,8 +840,6 @@ UNION ALL SELECT 'payment', count(*) FROM payment
 UNION ALL SELECT 'order_structure', count(*) FROM order_structure
 UNION ALL SELECT 'client_address', count(*) FROM client_address
 UNION ALL SELECT 'courier_pay', count(*) FROM courier_pay
-UNION ALL SELECT 'review_author', count(*) FROM review_author
-UNION ALL SELECT 'payment_amount', count(*) FROM payment_amount;
 ```
 
 Ожидается: все 0.

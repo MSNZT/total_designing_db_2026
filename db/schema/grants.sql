@@ -11,9 +11,6 @@ BEGIN
 END;
 $$;
 
-ALTER ROLE inspector
-WITH LOGIN PASSWORD 'NetoSQL2025';
-
 GRANT ALL PRIVILEGES ON SCHEMA sorokin_food TO inspector;
 
 GRANT ALL PRIVILEGES ON ALL TABLES
@@ -31,8 +28,4 @@ GRANT USAGE ON SCHEMA information_schema TO inspector;
 
 GRANT USAGE ON SCHEMA pg_catalog TO inspector;
 
-GRANT EXECUTE ON FUNCTION exts.uuid_generate_v4()
-TO inspector;
-
-ALTER ROLE inspector
-SET search_path TO sorokin_food, exts, public;
+GRANT EXECUTE ON FUNCTION exts.uuid_generate_v4() TO inspector;

@@ -1,257 +1,60 @@
-CREATE OR REPLACE FUNCTION tf_order_structures_validate_restaurant()
-RETURNS TRIGGER
-LANGUAGE plpgsql
-AS $$
-DECLARE
-    order_restaurant_id UUID;
-    product_restaurant_id UUID;
-BEGIN
-    SELECT restaurant_id INTO order_restaurant_id FROM orders
-    WHERE order_id = NEW.order_id;
-
-    SELECT restaurant_id INTO product_restaurant_id from product
-    WHERE product_id = NEW.product_id;
-
-    IF order_restaurant_id != product_restaurant_id THEN
-        RAISE EXCEPTION 'Продукт (id=%) принадлежит другому ресторану',
-            NEW.product_id; 
-    END IF;
-
-    RETURN NEW;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION tf_product_validate_restaurant()
-RETURNS TRIGGER
-LANGUAGE plpgsql
-AS $$
-BEGIN
-    IF EXISTS (
-        SELECT 1 FROM order_structure os
-        JOIN orders o ON os.order_id = o.order_id
-        WHERE os.product_id = NEW.product_id and o.restaurant_id <> NEW.restaurant_id
-    ) THEN
-        RAISE EXCEPTION 'Изменение ресторана продукта нарушает принадлежность блюд заказам';
-    END IF;
-
-    RETURN NEW;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION tf_order_validate_restaurant()
-RETURNS TRIGGER
-LANGUAGE plpgsql
-AS $$
-BEGIN
-    IF EXISTS (
-        SELECT 1 FROM order_structure os
-        JOIN product p ON os.product_id = p.product_id
-        WHERE os.order_id = NEW.order_id and p.restaurant_id <> NEW.restaurant_id
-    ) THEN
-        RAISE EXCEPTION 'Изменение ресторана заказа нарушает принадлежность блюд ресторану';
-    END IF;
-
-    RETURN NEW;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION tf_payment_validate_amount()
-RETURNS TRIGGER
-LANGUAGE plpgsql
-AS $$
-DECLARE
-    v_ids UUID[];
-BEGIN
-    IF TG_OP = 'INSERT' THEN
-        v_ids := ARRAY[NEW.payment_id];
-    ELSIF TG_OP = 'DELETE' THEN
-        v_ids := ARRAY[OLD.payment_id];
-    ELSE
-        v_ids := ARRAY[OLD.payment_id, NEW.payment_id];
-    END IF;
-
-    IF EXISTS (
-        SELECT 1
-        FROM payment p
-        JOIN orders o ON o.order_id = p.order_id
-        LEFT JOIN payment_amount pa
-            ON pa.payment_id = p.payment_id
-        WHERE p.payment_id = ANY(v_ids)
-          AND pa.amount IS DISTINCT FROM o.total_amount
-    ) THEN
-        RAISE EXCEPTION
-            'У попытки оплаты отсутствует сумма или она не равна сумме заказа';
-    END IF;
-
-    RETURN NULL;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION tf_orders_validate_amount()
-RETURNS TRIGGER
-LANGUAGE plpgsql
-AS $$
-BEGIN
-    IF EXISTS (
-        SELECT 1
-        FROM orders o
-        JOIN payment p ON p.order_id = o.order_id
-        LEFT JOIN payment_amount pa
-            ON pa.payment_id = p.payment_id
-        WHERE o.order_id = NEW.order_id
-          AND pa.amount IS DISTINCT FROM o.total_amount
-    ) THEN
-        RAISE EXCEPTION
-            'Сумма попытки оплаты не соответствует сумме заказа';
-    END IF;
-
-    RETURN NULL;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION sorokin_food.tf_payment_update_order_pay_status()
-RETURNS TRIGGER
-LANGUAGE plpgsql
-AS $$
-DECLARE
-    v_old_order_id UUID;
-    v_new_order_id UUID;
-BEGIN
-    IF TG_OP = 'INSERT' THEN
-        v_new_order_id := NEW.order_id;
-    ELSIF TG_OP = 'DELETE' THEN
-        v_old_order_id := OLD.order_id;
-    ELSE
-        v_old_order_id := OLD.order_id;
-        v_new_order_id := NEW.order_id;
-    END IF;
-
-    UPDATE sorokin_food.orders o
-    SET pay_status = (
-        CASE
-            WHEN EXISTS (
-                SELECT 1
-                FROM sorokin_food.payment p
-                WHERE p.order_id = o.order_id
-                    AND p.status = 'успех'
-            ) THEN 'оплачен'
-
-            WHEN EXISTS (
-                SELECT 1
-                FROM sorokin_food.payment p
-                WHERE p.order_id = o.order_id
-                    AND p.status = 'в_обработке'
-            ) THEN 'ожидает'
-
-            WHEN EXISTS (
-                SELECT 1
-                FROM sorokin_food.payment p
-                WHERE p.order_id = o.order_id
-            ) THEN 'ошибка'
-
-            ELSE 'ожидает'
-        END
-    )::sorokin_food.order_pay_status
-    WHERE o.order_id IN (v_old_order_id, v_new_order_id);
-
-    RETURN NULL;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION tf_review_validate_entity()
-RETURNS TRIGGER
-LANGUAGE plpgsql
-AS $$
-BEGIN
-    CASE
-        WHEN NEW.entity_type = 'заказ'
-             AND NEW.entity_id <> NEW.order_id THEN
-            RAISE EXCEPTION
-                'entity_id должен совпадать с order_id';
-
-        WHEN NEW.entity_type = 'ресторан'
-             AND EXISTS (
-                 SELECT 1
-                 FROM orders o
-                 WHERE o.order_id = NEW.order_id
-                   AND o.restaurant_id <> NEW.entity_id
-             ) THEN
-            RAISE EXCEPTION
-                'Отзыв должен относиться к ресторану заказа';
-
-        WHEN NEW.entity_type = 'блюдо'
-             AND NOT EXISTS (
-                 SELECT 1
-                 FROM order_structure os
-                 WHERE os.order_id = NEW.order_id
-                   AND os.product_id = NEW.entity_id
-             ) THEN
-            RAISE EXCEPTION
-                'Отзыв должен относиться к блюду из заказа';
-
-        ELSE NULL;
-    END CASE;
-
-    RETURN NEW;
-END;
-$$;
-
-
 CREATE OR REPLACE FUNCTION rating_change()
 RETURNS TRIGGER
 LANGUAGE plpgsql
+SET search_path TO sorokin_food, exts, pg_catalog
 AS $$
 DECLARE
-    target_row review%ROWTYPE;
-    i INT;
+    v_old_id UUID;
+    v_old_type entity_type;
+    v_new_id UUID;
+    v_new_type entity_type;
 BEGIN
-    FOR i IN 1..2 LOOP
-        IF i = 1 THEN
-            IF TG_OP = 'INSERT' THEN
-                target_row := NEW;
-            ELSE
-                target_row := OLD;
+    CASE TG_OP
+        WHEN 'INSERT' THEN
+            v_new_id := NEW.entity_id;
+            v_new_type := NEW.entity_type;
+        WHEN 'DELETE' THEN
+            v_old_id := OLD.entity_id;
+            v_old_type := OLD.entity_type;
+        WHEN 'UPDATE' THEN
+            IF (OLD.entity_id, OLD.entity_type, OLD.rating)
+               IS NOT DISTINCT FROM
+               (NEW.entity_id, NEW.entity_type, NEW.rating) THEN
+                RETURN NULL;
             END IF;
-        ELSE
-            IF TG_OP <> 'UPDATE' THEN
-                EXIT;
-            END IF;
+            v_old_id := OLD.entity_id;
+            v_old_type := OLD.entity_type;
+            v_new_id := NEW.entity_id;
+            v_new_type := NEW.entity_type;
+    END CASE;
 
-            IF OLD.entity_id = NEW.entity_id
-               AND OLD.entity_type = NEW.entity_type THEN
-                EXIT;
-            END IF;
-            target_row := NEW;
-        END IF;
+    IF v_old_type = 'блюдо' OR v_new_type = 'блюдо' THEN
+        UPDATE product p
+        SET rating = (
+            SELECT ROUND(AVG(r.rating), 2)
+            FROM review r
+            WHERE r.entity_type = 'блюдо'
+              AND r.entity_id = p.product_id
+        )
+        WHERE (v_old_type = 'блюдо' AND p.product_id = v_old_id)
+           OR (v_new_type = 'блюдо' AND p.product_id = v_new_id);
+    END IF;
 
-        CASE
-            WHEN target_row.entity_type = 'блюдо' THEN
-                UPDATE product
-                SET rating = (
-                    SELECT AVG(r.rating)
-                    FROM review r
-                    WHERE r.entity_type = 'блюдо'
-                      AND r.entity_id = target_row.entity_id
-                )
-                WHERE product_id = target_row.entity_id;
+    IF v_old_type = 'ресторан' OR v_new_type = 'ресторан' THEN
+        UPDATE restaurant rest
+        SET rating = (
+            SELECT ROUND(AVG(r.rating), 2)
+            FROM review r
+            WHERE r.entity_type = 'ресторан'
+              AND r.entity_id = rest.restaurant_id
+        )
+        WHERE (v_old_type = 'ресторан' AND rest.restaurant_id = v_old_id)
+           OR (v_new_type = 'ресторан' AND rest.restaurant_id = v_new_id);
+    END IF;
 
-            WHEN target_row.entity_type = 'ресторан' THEN
-                UPDATE restaurant
-                SET rating = (
-                    SELECT AVG(r.rating)
-                    FROM review r
-                    WHERE r.entity_type = 'ресторан'
-                      AND r.entity_id = target_row.entity_id
-                )
-                WHERE restaurant_id = target_row.entity_id;
-            ELSE
-                NULL;
-        END CASE;
-    END LOOP;
     RETURN NULL;
 END;
 $$;
-
 
 CREATE OR REPLACE FUNCTION get_statistic()
 RETURNS TABLE (
@@ -262,6 +65,7 @@ RETURNS TABLE (
     best_user TEXT
 )
 LANGUAGE sql
+SET search_path TO sorokin_food, exts, pg_catalog
 AS $$
     WITH delivered AS MATERIALIZED (
         SELECT order_id, restaurant_id, client_id, total_amount
@@ -269,50 +73,60 @@ AS $$
         WHERE status = 'доставлен'
     ),
     amounts AS (
-        SELECT
-            restaurant_id,
-            SUM(total_amount) AS total_amount,
-            AVG(total_amount) AS avg_amount
+        SELECT restaurant_id,
+               SUM(total_amount) AS total_amount,
+               AVG(total_amount) AS avg_amount
         FROM delivered
         GROUP BY restaurant_id
     ),
-    popular_products AS (
-        SELECT
-            d.restaurant_id,
-            os.product_id,
-            SUM(os.quantity) AS total_quantity
+    product_counts AS MATERIALIZED (
+        SELECT d.restaurant_id, os.product_id, SUM(os.quantity) AS quantity_sum
         FROM delivered d
         JOIN order_structure os ON os.order_id = d.order_id
         GROUP BY d.restaurant_id, os.product_id
     ),
-    best_products AS (
-        SELECT DISTINCT ON (restaurant_id)
-            restaurant_id,
-            product_id
-        FROM popular_products
-        ORDER BY restaurant_id, total_quantity DESC, RANDOM()
+    product_max AS (
+        SELECT restaurant_id, MAX(quantity_sum) AS max_quantity
+        FROM product_counts
+        GROUP BY restaurant_id
     ),
-    active_clients AS (
-        SELECT
-            restaurant_id,
-            client_id,
-            COUNT(*) AS orders_count
+    product_ties AS (
+        SELECT p.restaurant_id, ARRAY_AGG(p.product_id) AS ids
+        FROM product_counts p
+        JOIN product_max m ON m.restaurant_id = p.restaurant_id
+                          AND m.max_quantity = p.quantity_sum
+        GROUP BY p.restaurant_id
+    ),
+    best_products AS (
+        SELECT restaurant_id, ids[1 + FLOOR(RANDOM() * CARDINALITY(ids))::INT] AS product_id
+        FROM product_ties
+    ),
+    client_counts AS MATERIALIZED (
+        SELECT restaurant_id, client_id, COUNT(*) AS order_count
         FROM delivered
         GROUP BY restaurant_id, client_id
     ),
+    client_max AS (
+        SELECT restaurant_id, MAX(order_count) AS max_orders
+        FROM client_counts
+        GROUP BY restaurant_id
+    ),
+    client_ties AS (
+        SELECT c.restaurant_id, ARRAY_AGG(c.client_id) AS ids
+        FROM client_counts c
+        JOIN client_max m ON m.restaurant_id = c.restaurant_id
+                         AND m.max_orders = c.order_count
+        GROUP BY c.restaurant_id
+    ),
     best_clients AS (
-        SELECT DISTINCT ON (restaurant_id)
-            restaurant_id,
-            client_id
-        FROM active_clients
-        ORDER BY restaurant_id, orders_count DESC, RANDOM()
+        SELECT restaurant_id, ids[1 + FLOOR(RANDOM() * CARDINALITY(ids))::INT] AS client_id
+        FROM client_ties
     )
-    SELECT
-        r.restaurant_name::TEXT,
-        p.product_name::TEXT,
-        COALESCE(a.total_amount, 0),
-        a.avg_amount,
-        c.login::TEXT
+    SELECT r.restaurant_name::TEXT,
+           p.product_name::TEXT,
+           COALESCE(a.total_amount, 0),
+           a.avg_amount,
+           c.login::TEXT
     FROM restaurant r
     LEFT JOIN amounts a ON a.restaurant_id = r.restaurant_id
     LEFT JOIN best_products bp ON bp.restaurant_id = r.restaurant_id
@@ -321,208 +135,127 @@ AS $$
     LEFT JOIN client c ON c.client_id = bc.client_id;
 $$;
 
-CREATE OR REPLACE FUNCTION tf_order_structure_snapshot_price()
+CREATE OR REPLACE FUNCTION payment_change()
 RETURNS TRIGGER
 LANGUAGE plpgsql
+SET search_path TO sorokin_food, exts, pg_catalog
+AS $$
+DECLARE
+    v_old_order UUID;
+    v_new_order UUID;
+BEGIN
+    CASE TG_OP
+        WHEN 'INSERT' THEN v_new_order := NEW.order_id;
+        WHEN 'DELETE' THEN v_old_order := OLD.order_id;
+        WHEN 'UPDATE' THEN
+            v_old_order := OLD.order_id;
+            v_new_order := NEW.order_id;
+    END CASE;
+
+    UPDATE orders o
+    SET pay_status = (
+        SELECT CASE WHEN BOOL_OR(p.status='успех') THEN 'оплачен'
+                    WHEN BOOL_OR(p.status='в_обработке') OR COUNT(*)=0 THEN 'ожидает'
+                    ELSE 'ошибка' END::order_pay_status
+        FROM payment p WHERE p.order_id=o.order_id
+    )
+    WHERE o.order_id IN (v_old_order,v_new_order);
+    RETURN NULL;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION validate_review_target()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path TO sorokin_food, exts, pg_catalog
 AS $$
 BEGIN
-    IF TG_OP = 'INSERT'
-       OR NEW.product_id IS DISTINCT FROM OLD.product_id THEN
-
-        SELECT p.price
-        INTO NEW.unit_price
-        FROM product p
-        WHERE p.product_id = NEW.product_id;
-
+    IF NEW.entity_type='блюдо' AND NOT EXISTS (
+        SELECT 1 FROM order_structure
+        WHERE order_id=NEW.order_id AND product_id=NEW.entity_id
+    ) THEN
+        RAISE EXCEPTION 'Блюдо отзыва не входит в заказ (BR-9.2)'
+            USING ERRCODE='23514';
+    ELSIF NEW.entity_type='ресторан' AND NOT EXISTS (
+        SELECT 1 FROM orders
+        WHERE order_id=NEW.order_id AND restaurant_id=NEW.entity_id
+    ) THEN
+        RAISE EXCEPTION 'Ресторан отзыва не соответствует заказу (BR-9.2)'
+            USING ERRCODE='23514';
     END IF;
-
     RETURN NEW;
 END;
 $$;
 
-CREATE OR REPLACE FUNCTION tf_order_validate_composition()
+CREATE OR REPLACE FUNCTION validate_order_item()
 RETURNS TRIGGER
 LANGUAGE plpgsql
+SET search_path TO sorokin_food, exts, pg_catalog
 AS $$
 DECLARE
-    v_ids UUID[];
-    v_id UUID;
-    v_amount NUMERIC;
-    v_count BIGINT;
-    v_sum NUMERIC;
+    v_removing BOOLEAN := FALSE;
 BEGIN
-    IF TG_TABLE_NAME = 'orders' THEN
-        v_ids := ARRAY[NEW.order_id];
-    ELSIF TG_OP = 'INSERT' THEN
-        v_ids := ARRAY[NEW.order_id];
-    ELSIF TG_OP = 'DELETE' THEN
-        v_ids := ARRAY[OLD.order_id];
-    ELSE
-        v_ids := ARRAY[OLD.order_id, NEW.order_id];
+    IF TG_OP='DELETE' THEN
+        v_removing := TRUE;
+    ELSIF TG_OP='UPDATE' THEN
+        v_removing := (OLD.order_id,OLD.product_id)
+                      IS DISTINCT FROM (NEW.order_id,NEW.product_id);
     END IF;
 
-    FOR v_id IN
-        SELECT DISTINCT id
-        FROM unnest(v_ids) AS id
-        WHERE id IS NOT NULL
-    LOOP
-        SELECT order_amount
-        INTO v_amount
-        FROM orders
-        WHERE order_id = v_id
-        FOR UPDATE;
-
-        IF NOT FOUND THEN
-            CONTINUE;
+    IF v_removing THEN
+        IF EXISTS (
+            SELECT 1 FROM review r
+            WHERE r.order_id=OLD.order_id AND r.entity_type='блюдо'
+              AND r.entity_id=OLD.product_id
+        ) THEN
+            RAISE EXCEPTION 'Позиция заказа используется в отзыве (BR-9.2)'
+                USING ERRCODE='23514';
         END IF;
+    END IF;
+    IF TG_OP='DELETE' THEN RETURN OLD; END IF;
 
-        SELECT
-            COUNT(*),
-            ROUND(SUM(unit_price * quantity), 2)
-        INTO v_count, v_sum
-        FROM order_structure
-        WHERE order_id = v_id;
+    IF EXISTS (
+        SELECT 1 FROM orders o CROSS JOIN product p
+        WHERE o.order_id=NEW.order_id AND p.product_id=NEW.product_id
+          AND o.restaurant_id<>p.restaurant_id
+    ) THEN
+        RAISE EXCEPTION 'Блюдо относится к другому ресторану (BR-7.3)'
+            USING ERRCODE='23514';
+    END IF;
+    RETURN NEW;
+END;
+$$;
 
-        IF v_count = 0 THEN
-            RAISE EXCEPTION
-                'Заказ % должен содержать минимум одну позицию',
-                v_id;
+CREATE OR REPLACE FUNCTION validate_restaurant_change()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path TO sorokin_food, exts, pg_catalog
+AS $$
+BEGIN
+    IF OLD.restaurant_id IS NOT DISTINCT FROM NEW.restaurant_id THEN
+        RETURN NEW;
+    END IF;
+    IF TG_TABLE_NAME='orders' THEN
+        IF EXISTS (
+            SELECT 1 FROM order_structure s JOIN product p USING(product_id)
+            WHERE s.order_id=OLD.order_id AND p.restaurant_id<>NEW.restaurant_id
+        ) OR EXISTS (
+            SELECT 1 FROM review r
+            WHERE r.order_id=OLD.order_id AND r.entity_type='ресторан'
+              AND r.entity_id<>NEW.restaurant_id
+        ) THEN
+            RAISE EXCEPTION 'Смена ресторана нарушает состав или отзыв (BR-7.3, BR-9.2)'
+                USING ERRCODE='23514';
         END IF;
-
-        IF v_amount IS DISTINCT FROM v_sum THEN
-            RAISE EXCEPTION
-                'Сумма заказа %: указано %, сумма позиций %',
-                v_id, v_amount, v_sum;
+    ELSIF TG_TABLE_NAME='product' THEN
+        IF EXISTS (
+            SELECT 1 FROM order_structure s JOIN orders o USING(order_id)
+            WHERE s.product_id=OLD.product_id AND o.restaurant_id<>NEW.restaurant_id
+        ) THEN
+            RAISE EXCEPTION 'Смена ресторана блюда нарушает состав заказа (BR-7.3)'
+                USING ERRCODE='23514';
         END IF;
-    END LOOP;
-
-    RETURN NULL;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION tf_review_validate_author()
-RETURNS TRIGGER
-LANGUAGE plpgsql
-AS $$
-DECLARE
-    v_ids UUID[];
-BEGIN
-    IF TG_OP = 'INSERT' THEN
-        v_ids := ARRAY[NEW.review_id];
-    ELSIF TG_OP = 'DELETE' THEN
-        v_ids := ARRAY[OLD.review_id];
-    ELSE
-        v_ids := ARRAY[OLD.review_id, NEW.review_id];
     END IF;
-
-    IF EXISTS (
-        SELECT 1
-        FROM review r
-        JOIN orders o ON o.order_id = r.order_id
-        LEFT JOIN review_author ra
-            ON ra.review_id = r.review_id
-        WHERE r.review_id = ANY(v_ids)
-          AND ra.client_id IS DISTINCT FROM o.client_id
-    ) THEN
-        RAISE EXCEPTION
-            'Автор отзыва отсутствует или не совпадает с клиентом заказа';
-    END IF;
-
-    RETURN NULL;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION tf_orders_validate_review_links()
-RETURNS TRIGGER
-LANGUAGE plpgsql
-AS $$
-BEGIN
-    IF EXISTS (
-        SELECT 1
-        FROM orders o
-        JOIN review r ON r.order_id = o.order_id
-        LEFT JOIN review_author ra
-            ON ra.review_id = r.review_id
-        WHERE o.order_id = NEW.order_id
-          AND (
-              ra.client_id IS DISTINCT FROM o.client_id
-              OR (
-                  r.entity_type = 'ресторан'
-                  AND r.entity_id <> o.restaurant_id
-              )
-          )
-    ) THEN
-        RAISE EXCEPTION
-            'Изменение заказа нарушает связь с отзывами';
-    END IF;
-
-    RETURN NULL;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION tf_order_structure_validate_reviews()
-RETURNS TRIGGER
-LANGUAGE plpgsql
-AS $$
-BEGIN
-    IF EXISTS (
-        SELECT 1
-        FROM review r
-        WHERE r.order_id = OLD.order_id
-          AND r.entity_type = 'блюдо'
-          AND r.entity_id = OLD.product_id
-          AND NOT EXISTS (
-              SELECT 1
-              FROM order_structure os
-              WHERE os.order_id = r.order_id
-                AND os.product_id = r.entity_id
-          )
-    ) THEN
-        RAISE EXCEPTION
-            'Нельзя убрать блюдо % из заказа %: на него есть отзыв',
-            OLD.product_id, OLD.order_id;
-    END IF;
-
-    RETURN NULL;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION tf_orders_validate_pay_status()
-RETURNS TRIGGER
-LANGUAGE plpgsql
-AS $$
-BEGIN
-    IF EXISTS (
-        SELECT 1
-        FROM orders o
-        WHERE o.order_id = NEW.order_id
-          AND o.pay_status IS DISTINCT FROM (
-              CASE
-                  WHEN EXISTS (
-                      SELECT 1 FROM payment p
-                      WHERE p.order_id = o.order_id
-                        AND p.status = 'успех'
-                  ) THEN 'оплачен'
-
-                  WHEN EXISTS (
-                      SELECT 1 FROM payment p
-                      WHERE p.order_id = o.order_id
-                        AND p.status = 'в_обработке'
-                  ) THEN 'ожидает'
-
-                  WHEN EXISTS (
-                      SELECT 1 FROM payment p
-                      WHERE p.order_id = o.order_id
-                  ) THEN 'ошибка'
-
-                  ELSE 'ожидает'
-              END
-          )::order_pay_status
-    ) THEN
-        RAISE EXCEPTION
-            'Статус оплаты заказа не соответствует попыткам оплаты';
-    END IF;
-
-    RETURN NULL;
+    RETURN NEW;
 END;
 $$;
